@@ -8,6 +8,7 @@ import math
 import random
 from collections import Counter
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -162,6 +163,8 @@ def mean_graph(pairs, user_positions, movie_positions, device):
 
 
 def check_graph(graph, expected, users, movies, forbidden):
+    if len(graph) != 2:
+        raise ValueError("Graph must contain both adjacency directions")
     for adjacency, reversed_edge in zip(graph, (True, False)):
         row, col = adjacency.indices().cpu().tolist()
         actual = ({(users[r], movies[c]) for r, c in zip(row, col)} if reversed_edge
@@ -181,9 +184,9 @@ def candidate_rankings(model, features, graph, cases, users, movies):
             for (user, case), user_scores in zip(cases.items(), scores)}
 
 
-def modality_features(variant, arrays, movie_count, device, masked=(), mask_poster=False, mask_plot=False):
+def modality_features(variant, arrays, movie_count, device, masked=(), mask_poster=False, mask_plot=False, *, seed=SEED):
     if variant == "random":
-        values = np.random.default_rng(SEED).standard_normal((movie_count, 642), dtype=np.float32)
+        values = np.random.default_rng(seed).standard_normal((movie_count, 642), dtype=np.float32)
         return F.normalize(torch.from_numpy(values).to(device), dim=1)
 
     columns, flags = [], []
@@ -200,8 +203,8 @@ def modality_features(variant, arrays, movie_count, device, masked=(), mask_post
 
 
 def train_variant(variant, features, train_graph, validation_graph, positive, negative, cases,
-                  users, movies, epochs, output):
-    torch.manual_seed(SEED)
+                  users, movies, epochs, output, *, seed=SEED):
+    torch.manual_seed(seed)
     model = GraphSAGE(len(users), features.shape[1]).to(features.device)
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     pairs = torch.cat((positive, negative))
@@ -209,7 +212,9 @@ def train_variant(variant, features, train_graph, validation_graph, positive, ne
                         torch.zeros(len(negative), device=features.device)))
     best_recall, best_state = -1.0, None
     training = []
+    training_seconds = 0.0
     for epoch in range(1, epochs + 1):
+        started = perf_counter()
         model.train()
         optimizer.zero_grad()
         user_vectors, movie_vectors = model.encode(features, train_graph)
@@ -217,6 +222,7 @@ def train_variant(variant, features, train_graph, validation_graph, positive, ne
         loss = F.binary_cross_entropy_with_logits(scores, labels)
         loss.backward()
         optimizer.step()
+        training_seconds += perf_counter() - started
 
         ranks = candidate_rankings(model, features, validation_graph, cases, users, movies)
         metrics = evaluate(cases, ranks)
@@ -231,7 +237,8 @@ def train_variant(variant, features, train_graph, validation_graph, positive, ne
     torch.save({"state_dict": best_state, "variant": variant, "movie_ids": movies, "user_ids": list(users),
                 "epoch": best_epoch, "input_width": features.shape[1]}, output / f"{variant}.pt")
     result = {"input_width": features.shape[1], "trainable_parameters": sum(p.numel() for p in model.parameters()),
-              "best_epoch": best_epoch, "metrics": best_metrics, "epoch_history": training}
+              "best_epoch": best_epoch, "metrics": best_metrics, "epoch_history": training,
+              "training_seconds": training_seconds}
     write_json(output / f"{variant}_metrics.json", result)
     write_json(output / f"{variant}_rankings.json", best_ranks)
     return model, result, best_ranks

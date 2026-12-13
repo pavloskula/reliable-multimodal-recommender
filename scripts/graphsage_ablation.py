@@ -21,8 +21,8 @@ LABEL = "exploratory validation comparison after held-out evaluation"
 VALIDATION = Path("outputs/graphsage/validation")
 
 
-def initial_state_hash(user_count, width):
-    torch.manual_seed(SEED)
+def initial_state_hash(user_count, width, seed=SEED):
+    torch.manual_seed(seed)
     digest = hashlib.sha256()
     for name, value in GraphSAGE(user_count, width).state_dict().items():
         digest.update(name.encode())
@@ -46,7 +46,7 @@ def compare(control, content):
     return rows
 
 
-def run(args):
+def run(args, seed=SEED):
     torch.set_num_threads(2)
     args.device = "cpu"
     args.variants = ["multimodal"]
@@ -81,7 +81,7 @@ def run(args):
     positive = torch.tensor([(upos[u], mpos[m]) for u, m in positives])
     negative = torch.tensor([(upos[u], mpos[m]) for u, m in negatives])
 
-    random_block = modality_features("random", {}, len(movies), args.device)
+    random_block = modality_features("random", {}, len(movies), args.device, seed=seed)
     arrays = normalized_feature_arrays(exports, movies, args.device)
     content_block = modality_features("multimodal", arrays, len(movies), args.device)
     features = {VARIANTS[0]: torch.cat((random_block, torch.zeros_like(content_block)), dim=1),
@@ -91,7 +91,7 @@ def run(args):
     if (control.shape != content.shape or not torch.equal(control[:, :random_width], content[:, :random_width])
             or torch.count_nonzero(control[:, random_width:]) or not torch.isfinite(content).all()):
         raise ValueError("Ablation inputs do not share the same random block and width")
-    initial_states = {name: initial_state_hash(len(users), matrix.shape[1]) for name, matrix in features.items()}
+    initial_states = {name: initial_state_hash(len(users), matrix.shape[1], seed) for name, matrix in features.items()}
     if len(set(initial_states.values())) != 1:
         raise ValueError("Ablation models could not share the same initial weights")
 
@@ -99,10 +99,12 @@ def run(args):
     command = [".venv/bin/python", "scripts/graphsage_ablation.py", "--output-dir", str(args.output_dir)]
     if args.smoke:
         command.append("--smoke")
+    if seed != SEED:
+        command.extend(("--seed", str(seed)))
     args.output_dir.mkdir(parents=True, exist_ok=False)
     write_json(args.output_dir / "config.json", {
         "label": LABEL, "partition": "validation", "smoke": args.smoke, "command": shlex.join(command),
-        **settings, "epochs": epochs, "torch_version": torch.__version__, "variants": list(VARIANTS),
+        **settings, "seed": seed, "edge_seed": SEED, "epochs": epochs, "torch_version": torch.__version__, "variants": list(VARIANTS),
         "inputs": inputs, "validation_config": {"path": str(original_config), "sha256": sha256(original_config)},
         "edge_source": {"path": str(edge_path), "sha256": sha256(edge_path)}, "edge_hashes": hashes,
         "edge_counts": {name: len(pairs) for name, pairs in edges.items()}, "coverage": coverage,
@@ -114,27 +116,29 @@ def run(args):
     results = {}
     for name, matrix in features.items():
         _, results[name], _ = train_variant(name, matrix, train_graph, validation_graph, positive, negative,
-                                            cases, upos, movies, epochs, args.output_dir)
+                                            cases, upos, movies, epochs, args.output_dir, seed=seed)
         if not all(math.isfinite(row["loss"]) for row in results[name]["epoch_history"]):
             raise ValueError(f"{name} had a non-finite loss")
     if len({model["trainable_parameters"] for model in results.values()}) != 1:
         raise ValueError("Ablation models have different parameter counts")
     rows = compare(*(results[name]["metrics"] for name in VARIANTS))
     write_csv(args.output_dir / "paired_table.csv", tuple(rows[0]), rows)
-    write_json(args.output_dir / "paired_metrics.json", {"label": LABEL, "partition": "validation",
-                                                          "smoke": args.smoke, "models": results, "paired": rows})
+    report = {"label": LABEL, "partition": "validation", "smoke": args.smoke, "models": results, "paired": rows}
+    write_json(args.output_dir / "paired_metrics.json", report)
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--seed", type=int, default=SEED)
     args = parser.parse_args()
     args.split_dir = Path("outputs/latest-small")
     args.baselines = Path("outputs/ranking/validation_metrics.json")
     args.text = Path("outputs/content/text/features.npz")
     args.poster = Path("outputs/content/poster/features.npz")
-    run(args)
+    run(args, seed=args.seed)
 
 
 if __name__ == "__main__":
